@@ -120,6 +120,10 @@ def get_todays_tasks(db: Session, child_id: UUID) -> list[DailyTask]:
     return generate_todays_tasks(db, child_id)
 
 
+def _is_historical_streak_task(task: DailyTask, today: date) -> bool:
+    return task.approved and task.created_at.astimezone(UTC).date() <= task.task_date < today
+
+
 def _award_task_and_update_streak(db: Session, task: DailyTask) -> None:
     stars = task.reward_stars
     if stars > 0:
@@ -132,6 +136,14 @@ def _award_task_and_update_streak(db: Session, task: DailyTask) -> None:
                 reason=task.title,
             )
         )
+    today = date.today()
+    if _is_historical_streak_task(task, today):
+        db.flush()
+        streak = _recalculate_streak_from_tasks(db, task.child_id)
+        streak.last_completed_date = today
+        db.commit()
+        return
+
     try:
         db.commit()
     except Exception:
@@ -142,7 +154,6 @@ def _award_task_and_update_streak(db: Session, task: DailyTask) -> None:
     streak = _get_or_create_streak(db, task.child_id, for_update=True)
     if _has_new_historical_deletion(db, streak):
         streak = _recalculate_streak_from_tasks(db, task.child_id)
-    today = date.today()
 
     # Always track that a task was completed today (for get_reward_summary)
     previous_date = streak.streak_updated_date or streak.last_completed_date
@@ -335,9 +346,14 @@ def revoke_daily_task(db: Session, task_id: UUID, parent_id: UUID) -> DailyTask:
         )
     )
 
-    streak = db.scalar(select(Streak).where(Streak.child_id == task.child_id))
+    today = date.today()
+    if _is_historical_streak_task(task, today):
+        db.flush()
+        streak = _recalculate_streak_from_tasks(db, task.child_id)
+    else:
+        streak = db.scalar(select(Streak).where(Streak.child_id == task.child_id))
     if streak:
-        if streak.streak_updated_date == task.task_date:
+        if task.task_date == today == streak.streak_updated_date:
             threshold = get_or_create_reward_settings(db, task.child_id).streak_threshold
             tasks = list(
                 db.scalars(

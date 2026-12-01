@@ -395,6 +395,77 @@ def test_summary_reconciles_deletions_made_before_fix_without_counting_unfinishe
     assert streak.longest_days == 41
 
 
+@pytest.mark.parametrize(('action', 'late_added', 'another_miss', 'after_check'), [
+    ('check', False, False, 3),
+    ('approve', False, False, 3),
+    ('check', False, True, 1),
+    ('check', True, False, 1),
+])
+def test_completing_and_revoking_historical_task_recalculates_streak(
+    client, family, db_session, action, late_added, another_miss, after_check,
+):
+    headers, child_headers, child_id, plans = family
+    child_uuid = UUID(child_id)
+    today = date.today()
+    gap = today - timedelta(days=4)
+    last_qualified = today - timedelta(days=1)
+
+    def task_on(day, status, created_at=None):
+        task = DailyTask(
+            child_id=child_uuid, plan_id=UUID(plans[0]), task_date=day,
+            title='historical streak fixture', status=status, approved=True,
+            created_at=created_at or datetime.combine(day, time(12), UTC),
+        )
+        db_session.add(task)
+        return task
+
+    task_on(today - timedelta(days=6), 'completed')
+    task_on(gap, 'completed')
+    if late_added:
+        task_on(gap, 'pending')
+    backfill = task_on(
+        gap, 'submitted' if action == 'approve' else 'pending',
+        datetime.now(UTC) if late_added else None,
+    )
+    if another_miss:
+        task_on(today - timedelta(days=2), 'pending')
+    task_on(last_qualified, 'completed')
+    task_on(today, 'pending')
+    streak = Streak(
+        child_id=child_uuid, current_days=1, longest_days=17,
+        streak_updated_date=last_qualified, last_completed_date=last_qualified,
+    )
+    db_session.add(streak)
+    db_session.commit()
+
+    task_url = f'/api/v1/plans/tasks/{backfill.id}'
+    response = client.post(f'{task_url}/{action}', headers=headers)
+    assert response.status_code == 200, response.text
+    if action == 'check':
+        assert client.post(f'{task_url}/check', headers=headers).status_code == 200
+
+    rewards = select(func.count()).select_from(RewardLedger).where(
+        RewardLedger.source_type == 'daily_task', RewardLedger.source_id == backfill.id,
+    )
+    assert db_session.scalar(rewards) == 1
+    response = client.get('/api/v1/child/today', headers=child_headers)
+    assert response.status_code == 200, response.text
+    assert response.json()['rewards']['current_streak_days'] == after_check
+    db_session.refresh(streak)
+    assert streak.streak_updated_date == last_qualified
+    assert streak.longest_days == 17
+    analytics = client.get(f'/api/v1/plans/children/{child_id}/analytics', headers=headers)
+    assert analytics.status_code == 200, analytics.text
+    assert analytics.json()['insights']['streak']['current_streak_days'] == after_check
+
+    response = client.post(f'{task_url}/revoke', headers=headers)
+    assert response.status_code == 200, response.text
+    assert db_session.scalar(rewards) == 0
+    response = client.get('/api/v1/child/today', headers=child_headers)
+    assert response.status_code == 200, response.text
+    assert response.json()['rewards']['current_streak_days'] == 1
+
+
 @pytest.mark.parametrize('invalid_date', ['', 'NaN-NaN-NaN', '2026-02-30'])
 def test_invalid_history_date_is_rejected_without_creating_tasks(client, family, db_session, invalid_date):
     headers, _, child_id, plans = family
